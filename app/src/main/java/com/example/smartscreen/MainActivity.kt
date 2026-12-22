@@ -1,0 +1,469 @@
+package com.example.smartscreen
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.*
+import android.bluetooth.le.*
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.telephony.PhoneStateListener
+import android.telephony.TelephonyManager
+import android.util.Log
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageProxy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import android.graphics.Bitmap
+import android.util.Size
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.net.URL
+import java.util.UUID
+import java.util.concurrent.Executors
+import kotlin.concurrent.thread
+
+/**
+ * SmartScreen 手机协同 App 参考代码
+ *
+ * 功能:
+ *  1. BLE 连接手表(名称 SmartScreen, 服务 0xFFE0)
+ *  2. GPS 定位 -> 写入 0xFFE1 (格式 "lat,lng")
+ *  3. 音乐遥控: 订阅 0xFFE2 通知, 处理 toggle/next/prev/vol+/vol-/play:idx/search:kw
+ *  4. 音量控制: 调系统媒体音量, 回传 "V:vol/max"
+ *  5. 歌单/歌名回传: "M:歌名|歌手" / "L:歌名|歌手" / "LE:"
+ *  6. 搜索: 酷狗公开接口(平台可配置, 见 platform 字段)
+ *
+ * 依赖: 一个用于获取活跃媒体会话的 NotificationListenerService(Android 10+)
+ */
+class MainActivity : AppCompatActivity() {
+
+    companion object {
+        var instance: MainActivity? = null
+    }
+
+    // ---------- BLE UUID ----------
+    private val SERVICE_UUID = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb")
+    private val WRITE_UUID   = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb")
+    private val NOTIFY_UUID  = UUID.fromString("0000ffe2-0000-1000-8000-00805f9b34fb")
+    private val CAM_UUID     = UUID.fromString("0000ffe3-0000-1000-8000-00805f9b34fb")
+    private val CCCD_UUID    = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+    private var gatt: BluetoothGatt? = null
+    private var writeChar: BluetoothGattCharacteristic? = null
+    private var notifyChar: BluetoothGattCharacteristic? = null
+    private var camChar: BluetoothGattCharacteristic? = null
+
+    // ---------- 相机 ----------
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var imageCapture: ImageCapture? = null
+    private var imageAnalysis: ImageAnalysis? = null
+    private var cameraStreaming = false
+    private val cameraExecutor = Executors.newSingleThreadExecutor()
+
+    // ---------- 音乐/音量 ----------
+    private var mediaController: MediaController? = null
+    private lateinit var audioManager: AudioManager
+    private lateinit var sessionManager: MediaSessionManager
+
+    // ---------- GPS ----------
+    private var locationManager: LocationManager? = null
+
+    // 歌单(手机端缓存, 用于 play:index)
+    private val playlist = mutableListOf<Pair<String, String>>() // (title, artist)
+
+    // 搜索平台: "kugou" | "qishui" | "netease"
+    private var platform = "kugou"
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+        instance = this
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        sessionManager = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+        requestPermissions()
+        startCallListener()
+        // 界面上的「连接」按钮调用 connect()
+    }
+
+    @SuppressLint("MissingPermission")
+    fun onConnectClick(view: android.view.View) {
+        connect()
+    }
+
+    // ================= 权限 =================
+    private fun requestPermissions() {
+        val perms = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 31) {
+            perms += Manifest.permission.BLUETOOTH_SCAN
+            perms += Manifest.permission.BLUETOOTH_CONNECT
+        }
+        perms += Manifest.permission.ACCESS_FINE_LOCATION
+        perms += Manifest.permission.ACCESS_COARSE_LOCATION
+        perms += Manifest.permission.READ_PHONE_STATE  // 来电状态
+        perms += Manifest.permission.CAMERA  // 远程相机
+        ActivityCompat.requestPermissions(this, perms.toTypedArray(), 100)
+        // 通知使用权(Android 10+ 获取活跃媒体会话需要), 引导用户开启
+        if (Build.VERSION.SDK_INT >= 29 && !isNotificationListenerEnabled()) {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        }
+    }
+
+    private fun isNotificationListenerEnabled(): Boolean {
+        val flat = Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
+        return flat?.contains(packageName) == true
+    }
+
+    // ================= BLE =================
+    @SuppressLint("MissingPermission")
+    fun connect() {
+        val scanner = BluetoothAdapter.getDefaultAdapter().bluetoothLeScanner
+        scanner.startScan(object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: ScanResult) {
+                if (result.device.name == "SmartScreen") {
+                    scanner.stopScan(this)
+                    gatt = result.device.connectGatt(this@MainActivity, false, gattCallback)
+                }
+            }
+        })
+    }
+
+    private val gattCallback = object : BluetoothGattCallback() {
+        @SuppressLint("MissingPermission")
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                g.requestMtu(512)  // 相机帧需要大 MTU
+                g.discoverServices()
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            val svc = g.getService(SERVICE_UUID) ?: return
+            writeChar = svc.getCharacteristic(WRITE_UUID)
+            notifyChar = svc.getCharacteristic(NOTIFY_UUID)
+            camChar = svc.getCharacteristic(CAM_UUID)
+            notifyChar?.let { c ->
+                g.setCharacteristicNotification(c, true)
+                val d = c.getDescriptor(CCCD_UUID)
+                d?.let {
+                    it.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    g.writeDescriptor(it)
+                }
+            }
+            startGps()
+            refreshNowPlaying()
+        }
+
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
+            if (c.uuid == NOTIFY_UUID) {
+                handleCommand(String(c.value ?: return))
+            }
+        }
+
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                Log.d("SmartScreen", "MTU negotiated: $mtu")
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun sendToWatch(data: String) {
+        val c = writeChar ?: return
+        c.value = data.toByteArray(Charsets.UTF_8)
+        c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        gatt?.writeCharacteristic(c)
+    }
+
+    // ================= 手表指令处理 =================
+    private fun handleCommand(cmd: String) {
+        val tc = mediaController?.transportControls
+        when {
+            cmd == "toggle" -> tc?.let { if (isPlaying()) it.pause() else it.play() }
+            cmd == "next" -> tc?.skipToNext()
+            cmd == "prev" -> tc?.skipToPrevious()
+            cmd == "vol+" -> changeVolume(+1)
+            cmd == "vol-" -> changeVolume(-1)
+            cmd.startsWith("play:") -> playSongAt(cmd.substringAfter("play:").toIntOrNull() ?: return)
+            cmd.startsWith("search:") -> search(cmd.substringAfter("search:"))
+            cmd == "call:answer" -> answerCall()
+            cmd == "call:reject" -> rejectCall()
+            cmd == "call:speaker" -> audioManager.isSpeakerphoneOn = true
+            cmd == "call:earpiece" -> audioManager.isSpeakerphoneOn = false
+            cmd == "cam:start" -> startCamera()
+            cmd == "cam:shot" -> takePhoto()
+            cmd == "cam:stop" -> stopCamera()
+        }
+    }
+
+    // ---------- 音量 ----------
+    private fun changeVolume(delta: Int) {
+        audioManager.adjustStreamVolume(
+            AudioManager.STREAM_MUSIC,
+            if (delta > 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,
+            0
+        )
+        sendVolumeBack()
+    }
+
+    private fun sendVolumeBack() {
+        val vol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        sendToWatch("V:$vol/$max") // 音量回传(手表可显示音量条)
+    }
+
+    private fun isPlaying(): Boolean =
+        mediaController?.playbackState?.state == PlaybackState.STATE_PLAYING
+
+    // ================= 音乐(MediaSession) =================
+    /**
+     * 获取当前活跃媒体会话。Android 10+ 需要 NotificationListenerService
+     * (见 MediaNotificationListener.kt), 这里从服务拿 sessionToken 建立控制器。
+     */
+    fun bindMediaController(token: MediaSession.Token?) {
+        if (token == null) return
+        mediaController = MediaController(this, token)
+        mediaController?.registerCallback(object : MediaController.Callback() {
+            override fun onMetadataChanged(metadata: MediaMetadata?) {
+                metadata?.let { m ->
+                    val title = m.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "未知"
+                    val artist = m.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: "未知"
+                    sendToWatch("M:$title|$artist")
+                }
+            }
+            override fun onPlaybackStateChanged(state: PlaybackState?) {
+                sendVolumeBack()
+            }
+        })
+    }
+
+    private fun refreshNowPlaying() {
+        val m = mediaController?.metadata
+        if (m != null) {
+            val title = m.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "未知"
+            val artist = m.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: "未知"
+            sendToWatch("M:$title|$artist")
+        }
+    }
+
+    // ================= GPS =================
+    @SuppressLint("MissingPermission")
+    private fun startGps() {
+        locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        locationManager?.requestLocationUpdates(
+            LocationManager.GPS_PROVIDER, 2000L, 0f,
+            object : LocationListener {
+                override fun onLocationChanged(loc: Location) {
+                    sendToWatch("${loc.latitude},${loc.longitude}")
+                }
+            }
+        )
+    }
+
+    // ================= 搜索(酷狗公开接口示例) =================
+    private fun search(keyword: String) {
+        thread {
+            try {
+                playlist.clear()
+                sendToWatch("LE:")
+                when (platform) {
+                    "kugou" -> searchKugou(keyword)
+                    // TODO: 汽水音乐/网易云 私有接口在此补充
+                }
+            } catch (e: Exception) {
+                sendToWatch("M:搜索失败")
+            }
+        }
+    }
+
+    private fun searchKugou(keyword: String) {
+        val url = "http://mobilecdn.kugou.com/api/v3/search/song" +
+            "?format=json&keyword=$keyword&page=1&pagesize=20"
+        val json = JSONObject(URL(url).readText())
+        val info = json.getJSONObject("data").getJSONArray("info")
+        for (i in 0 until info.length()) {
+            val s = info.getJSONObject(i)
+            val title = s.getString("songname")
+            val artist = s.getString("singername")
+            playlist.add(title to artist)
+            sendToWatch("L:$title|$artist")
+        }
+    }
+
+    private fun playSongAt(idx: Int) {
+        if (idx in playlist.indices) {
+            val (title, artist) = playlist[idx]
+            // 真正播放需平台播放接口(酷狗需 hash+album_id); 参考代码先回传歌名
+            sendToWatch("M:$title|$artist")
+            // TODO: 调平台播放接口播放该曲
+        }
+    }
+
+    // ================= 来电接听/拒接 =================
+    private fun startCallListener() {
+        val tm = getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+        @SuppressLint("MissingPermission")
+        tm.listen(object : PhoneStateListener() {
+            override fun onCallStateChanged(state: Int, phoneNumber: String?) {
+                when (state) {
+                    TelephonyManager.CALL_STATE_RINGING -> {
+                        val name = phoneNumber ?: "未知号码"
+                        sendToWatch("CALL:$name|${phoneNumber ?: ""}")
+                    }
+                    TelephonyManager.CALL_STATE_IDLE ->
+                        sendToWatch("CALLEND:")
+                }
+            }
+        }, PhoneStateListener.LISTEN_CALL_STATE)
+    }
+
+    /**
+     * 接听: Android 10+ 第三方 App 无法直接 acceptRingingCall(),
+     * 需以下任一方式:
+     *  1. 设为默认电话 App + ANSWER_PHONE_CALLS 权限
+     *  2. AccessibilityService 模拟点击系统接听按钮
+     *  3. ConnectionService 自管电话账户
+     * 参考代码留 TODO, 需按上述方式之一实现。
+     */
+    private fun answerCall() {
+        // TODO: 用 AccessibilityService 或默认拨号 App 方式接听
+    }
+
+    private fun rejectCall() {
+        // 挂断: 部分设备可用 TelecomManager.endCall(), 需 MODIFY_PHONE_STATE
+        try {
+            val tm = getSystemService(Context.TELECOM_SERVICE) as android.telecom.TelecomManager
+            if (Build.VERSION.SDK_INT >= 28) {
+                tm.endCall()
+            }
+        } catch (e: Exception) {
+            // 无权限时静默失败
+        }
+    }
+
+    // ================= 相机(远程相机) =================
+    private fun startCamera() {
+        if (cameraStreaming) return
+        val future = ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            try {
+                cameraProvider = future.get()
+                val analysis = ImageAnalysis.Builder()
+                    .setTargetResolution(Size(320, 240))
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .build()
+                analysis.setAnalyzer(cameraExecutor) { image ->
+                    if (cameraStreaming) {
+                        try {
+                            val bmp = imageProxyToBitmap(image)
+                            val small = Bitmap.createScaledBitmap(bmp, 160, 120, true)
+                            val baos = ByteArrayOutputStream()
+                            small.compress(Bitmap.CompressFormat.JPEG, 40, baos)
+                            sendFrame(baos.toByteArray())
+                            small.recycle()
+                            bmp.recycle()
+                        } catch (e: Exception) {
+                            Log.w("SmartScreen", "frame encode: ${e.message}")
+                        }
+                    }
+                    image.close()
+                }
+                val capture = ImageCapture.Builder().build()
+                imageAnalysis = analysis
+                imageCapture = capture
+                cameraProvider?.unbindAll()
+                cameraProvider?.bindToLifecycle(
+                    this, CameraSelector.DEFAULT_BACK_CAMERA, analysis, capture
+                )
+                cameraStreaming = true
+                Log.i("SmartScreen", "camera started")
+            } catch (e: Exception) {
+                Log.e("SmartScreen", "startCamera: ${e.message}")
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun takePhoto() {
+        val capture = imageCapture ?: return
+        val dir = getExternalFilesDir(null) ?: return
+        val file = java.io.File(dir, "shot_${System.currentTimeMillis()}.jpg")
+        val output = ImageCapture.OutputFileOptions.Builder(file).build()
+        capture.takePicture(output, ContextCompat.getMainExecutor(this),
+            object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(result: ImageCapture.OutputFileResults) {
+                    Log.i("SmartScreen", "photo saved: ${file.absolutePath}")
+                }
+                override fun onError(exc: ImageCaptureException) {
+                    Log.e("SmartScreen", "photo error: ${exc.message}")
+                }
+            })
+    }
+
+    private fun stopCamera() {
+        cameraStreaming = false
+        cameraProvider?.unbindAll()
+        imageAnalysis = null
+        imageCapture = null
+        Log.i("SmartScreen", "camera stopped")
+    }
+
+    private fun imageProxyToBitmap(image: ImageProxy): Bitmap {
+        val buffer = image.planes[0].buffer
+        val pixelStride = image.planes[0].pixelStride
+        val rowStride = image.planes[0].rowStride
+        val rowPadding = rowStride - pixelStride * image.width
+        val padded = Bitmap.createBitmap(
+            image.width + rowPadding / pixelStride, image.height, Bitmap.Config.ARGB_8888
+        )
+        padded.copyPixelsFromBuffer(buffer)
+        return Bitmap.createBitmap(padded, 0, 0, image.width, image.height)
+    }
+
+    // 帧分块发送: 帧头 0xCA 0xFE + 2字节大端长度, 之后每 200 字节一块
+    @SuppressLint("MissingPermission")
+    private fun sendFrame(jpeg: ByteArray) {
+        val header = byteArrayOf(
+            0xCA.toByte(), 0xFE.toByte(),
+            ((jpeg.size shr 8) and 0xFF).toByte(),
+            (jpeg.size and 0xFF).toByte()
+        )
+        if (jpeg.isEmpty()) {
+            writeCamChunk(header)
+            return
+        }
+        val CHUNK = 200
+        val firstChunk = jpeg.copyOfRange(0, minOf(CHUNK, jpeg.size))
+        writeCamChunk(header + firstChunk)
+        var offset = firstChunk.size
+        while (offset < jpeg.size) {
+            val end = minOf(offset + CHUNK, jpeg.size)
+            writeCamChunk(jpeg.copyOfRange(offset, end))
+            offset = end
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun writeCamChunk(data: ByteArray) {
+        val c = camChar ?: return
+        c.value = data
+        c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        gatt?.writeCharacteristic(c)
+    }
+}

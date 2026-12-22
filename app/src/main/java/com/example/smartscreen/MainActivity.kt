@@ -13,6 +13,7 @@ import android.location.LocationManager
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Build
@@ -27,6 +28,7 @@ import androidx.core.content.ContextCompat
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import android.graphics.Bitmap
@@ -316,9 +318,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ================= 来电接听/拒接 =================
+    @SuppressLint("MissingPermission")
     private fun startCallListener() {
         val tm = getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
-        @SuppressLint("MissingPermission")
         tm.listen(object : PhoneStateListener() {
             override fun onCallStateChanged(state: Int, phoneNumber: String?) {
                 when (state) {

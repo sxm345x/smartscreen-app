@@ -252,7 +252,9 @@ class MainActivity : AppCompatActivity() {
         val scanner = BluetoothAdapter.getDefaultAdapter().bluetoothLeScanner
         scanner.startScan(object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
-                if (result.device.name == "SmartScreen") {
+                val name = result.scanRecord?.deviceName ?: result.device.name ?: ""
+                Log.d(TAG, "扫描到: $name RSSI:${result.rssi}")
+                if (name == "SmartScreen" || result.device.address == "CC:68:C7:91:30:C2") {
                     scanner.stopScan(this)
                     gatt = result.device.connectGatt(this@MainActivity, false, gattCallback)
                 }

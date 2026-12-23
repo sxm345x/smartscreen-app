@@ -344,7 +344,7 @@ class MainActivity : AppCompatActivity() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 setStatus("已连接, 发现服务中...")
-                g.requestMtu(512)  // 相机帧需要大 MTU
+                g.requestMtu(256)  // 对齐手表 NimBLE 配置(CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=256)
                 g.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 setStatus("未连接")

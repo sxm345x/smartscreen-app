@@ -67,6 +67,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         var instance: MainActivity? = null
+        private const val TAG = "SmartScreen"
     }
 
     // ---------- BLE UUID ----------

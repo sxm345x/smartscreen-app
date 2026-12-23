@@ -343,9 +343,8 @@ class MainActivity : AppCompatActivity() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                setStatus("已连接, 发现服务中...")
-                g.requestMtu(256)  // 对齐手表 NimBLE 配置(CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=256)
-                g.discoverServices()
+                setStatus("已连接, 请求 MTU...")
+                g.requestMtu(256)  // 先请求 MTU, 完成后再发现服务(见 onMtuChanged)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 setStatus("未连接")
                 gatt = null
@@ -380,9 +379,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                Log.d("SmartScreen", "MTU negotiated: $mtu")
-            }
+            // MTU 协商完成(无论成功与否), 再发起服务发现——标准做法: 不能在连接回调里连调 requestMtu+discoverServices
+            setStatus("发现服务中...")
+            g.discoverServices()
+            Log.d("SmartScreen", "MTU negotiated: $mtu status=$status")
         }
     }
 

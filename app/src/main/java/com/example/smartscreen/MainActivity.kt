@@ -26,12 +26,21 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.CameraControl
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.Recorder
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.Recording
+import androidx.camera.video.MediaStoreOutputOptions
 import android.graphics.Bitmap
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.util.Size
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -75,6 +84,10 @@ class MainActivity : AppCompatActivity() {
     private var cameraProvider: ProcessCameraProvider? = null
     private var imageCapture: ImageCapture? = null
     private var imageAnalysis: ImageAnalysis? = null
+    private var videoCapture: VideoCapture<Recorder>? = null
+    private var recording: Recording? = null
+    private var cameraControl: CameraControl? = null
+    private var currentZoom = 1.0f
     private var cameraStreaming = false
     private val cameraExecutor = Executors.newSingleThreadExecutor()
 
@@ -85,6 +98,13 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- GPS ----------
     private var locationManager: LocationManager? = null
+
+    // ---------- 步数(手机计步传感器) ----------
+    private var sensorManager: SensorManager? = null
+    private var stepSensor: Sensor? = null
+    private var stepBaseline = -1L   // 今日零点的累计步数基线(-1=待首次校准)
+    private var totalSteps = 0L      // 传感器累计步数(开机以来)
+    private var lastStepSent = 0L
 
     // 歌单(手机端缓存, 用于 play:index)
     private val playlist = mutableListOf<Pair<String, String>>() // (title, artist)
@@ -100,6 +120,7 @@ class MainActivity : AppCompatActivity() {
         sessionManager = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
         requestPermissions()
         startCallListener()
+        startStepCounter()
         // 界面上的「连接」按钮调用 connect()
     }
 
@@ -119,6 +140,7 @@ class MainActivity : AppCompatActivity() {
         perms += Manifest.permission.ACCESS_COARSE_LOCATION
         perms += Manifest.permission.READ_PHONE_STATE  // 来电状态
         perms += Manifest.permission.CAMERA  // 远程相机
+        perms += Manifest.permission.RECORD_AUDIO  // 录视频(带声音)
         ActivityCompat.requestPermissions(this, perms.toTypedArray(), 100)
         // 通知使用权(Android 10+ 获取活跃媒体会话需要), 引导用户开启
         if (Build.VERSION.SDK_INT >= 29 && !isNotificationListenerEnabled()) {
@@ -170,6 +192,7 @@ class MainActivity : AppCompatActivity() {
             }
             startGps()
             refreshNowPlaying()
+            sendStepsOnce()
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
@@ -211,6 +234,10 @@ class MainActivity : AppCompatActivity() {
             cmd == "cam:start" -> startCamera()
             cmd == "cam:shot" -> takePhoto()
             cmd == "cam:stop" -> stopCamera()
+            cmd == "cam:zoom:in" -> zoomIn()
+            cmd == "cam:zoom:out" -> zoomOut()
+            cmd == "cam:recstart" -> startRecording()
+            cmd == "cam:recstop" -> stopRecording()
         }
     }
 
@@ -276,6 +303,46 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         )
+    }
+
+    // ================= 步数(手机计步传感器) =================
+    private fun startStepCounter() {
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        stepSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_STEP_COUNTER) ?: return
+        val prefs = getSharedPreferences("smartscreen", Context.MODE_PRIVATE)
+        val today = java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.US)
+            .format(java.util.Date())
+        val savedDate = prefs.getString("step_date", "")
+        stepBaseline = if (savedDate == today) prefs.getLong("step_baseline", -1L) else -1L
+        sensorManager?.registerListener(stepListener, stepSensor, SensorManager.SENSOR_DELAY_NORMAL)
+        Log.i("SmartScreen", "step counter registered")
+    }
+
+    private val stepListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            totalSteps = event.values[0].toLong()
+            val prefs = getSharedPreferences("smartscreen", Context.MODE_PRIVATE)
+            if (stepBaseline < 0) {
+                // 首次校准: 当前累计值作为今日基线
+                stepBaseline = totalSteps
+                val today = java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.US)
+                    .format(java.util.Date())
+                prefs.edit().putString("step_date", today).putLong("step_baseline", stepBaseline).apply()
+            }
+            val daily = totalSteps - stepBaseline
+            val now = System.currentTimeMillis()
+            if (daily >= 0 && now - lastStepSent > 10000) {  // 最多每 10 秒发一次
+                lastStepSent = now
+                sendToWatch("S:$daily")
+            }
+        }
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
+    private fun sendStepsOnce() {
+        if (stepBaseline >= 0 && totalSteps >= stepBaseline) {
+            sendToWatch("S:${totalSteps - stepBaseline}")
+        }
     }
 
     // ================= 搜索(酷狗公开接口示例) =================
@@ -388,12 +455,23 @@ class MainActivity : AppCompatActivity() {
                     image.close()
                 }
                 val capture = ImageCapture.Builder().build()
+                val recorder = Recorder.Builder()
+                    .setQualitySelector(
+                        androidx.camera.video.QualitySelector.from(
+                            androidx.camera.video.Quality.SD,
+                            androidx.camera.video.Quality.HD
+                        )
+                    ).build()
+                val video = VideoCapture.withOutput(recorder)
                 imageAnalysis = analysis
                 imageCapture = capture
+                videoCapture = video
                 cameraProvider?.unbindAll()
-                cameraProvider?.bindToLifecycle(
-                    this, CameraSelector.DEFAULT_BACK_CAMERA, analysis, capture
+                val camera = cameraProvider?.bindToLifecycle(
+                    this, CameraSelector.DEFAULT_BACK_CAMERA, analysis, capture, video
                 )
+                cameraControl = camera?.cameraControl
+                currentZoom = 1.0f
                 cameraStreaming = true
                 Log.i("SmartScreen", "camera started")
             } catch (e: Exception) {
@@ -420,10 +498,60 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopCamera() {
         cameraStreaming = false
+        recording?.stop()
+        recording = null
         cameraProvider?.unbindAll()
         imageAnalysis = null
         imageCapture = null
+        videoCapture = null
+        cameraControl = null
+        currentZoom = 1.0f
         Log.i("SmartScreen", "camera stopped")
+    }
+
+    // ================= 相机变焦 / 录视频 =================
+    private fun zoomIn() {
+        val cc = cameraControl ?: return
+        currentZoom = (currentZoom * 1.25f).coerceAtMost(8.0f)
+        cc.setZoomRatio(currentZoom)
+        Log.i("SmartScreen", "zoom -> $currentZoom")
+    }
+
+    private fun zoomOut() {
+        val cc = cameraControl ?: return
+        currentZoom = (currentZoom / 1.25f).coerceAtLeast(1.0f)
+        cc.setZoomRatio(currentZoom)
+        Log.i("SmartScreen", "zoom -> $currentZoom")
+    }
+
+    private fun startRecording() {
+        val vc = videoCapture ?: return
+        if (recording != null) return
+        try {
+            val name = "rec_${System.currentTimeMillis()}.mp4"
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            }
+            val output = MediaStoreOutputOptions.Builder(
+                contentResolver,
+                android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            ).setContentValues(values).build()
+            recording = vc.output.prepareRecording(this, output)
+                .withAudioEnabled()
+                .start(ContextCompat.getMainExecutor(this)) { event ->
+                    Log.i("SmartScreen", "record event: ${event}")
+                }
+            Log.i("SmartScreen", "recording started")
+        } catch (e: Exception) {
+            Log.e("SmartScreen", "startRecording: ${e.message}")
+        }
+    }
+
+    private fun stopRecording() {
+        recording?.stop()
+        recording = null
+        Log.i("SmartScreen", "recording stopped")
     }
 
     private fun imageProxyToBitmap(image: ImageProxy): Bitmap {

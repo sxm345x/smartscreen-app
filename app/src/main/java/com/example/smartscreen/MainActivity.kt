@@ -343,8 +343,8 @@ class MainActivity : AppCompatActivity() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                setStatus("已连接, 请求 MTU...")
-                g.requestMtu(256)  // 先请求 MTU, 完成后再发现服务(见 onMtuChanged)
+                setStatus("已连接, 发现服务中...")
+                g.discoverServices()  // 直接用默认 MTU 发现服务(绕开 MTU 协商卡顿问题)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 setStatus("未连接")
                 gatt = null
@@ -379,9 +379,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
-            // MTU 协商完成(无论成功与否), 再发起服务发现——标准做法: 不能在连接回调里连调 requestMtu+discoverServices
-            setStatus("发现服务中...")
-            g.discoverServices()
+            // 只记录 MTU 变化, 不再依赖它发起服务发现(onConnectionStateChange 里已直接 discoverServices)
             Log.d("SmartScreen", "MTU negotiated: $mtu status=$status")
         }
     }

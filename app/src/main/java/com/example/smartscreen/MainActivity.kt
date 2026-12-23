@@ -252,15 +252,19 @@ class MainActivity : AppCompatActivity() {
         val scanner = BluetoothAdapter.getDefaultAdapter().bluetoothLeScanner
         scanner.startScan(object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
-                val name = result.scanRecord?.deviceName ?: result.device.name ?: ""
-                Log.d(TAG, "扫描到: $name RSSI:${result.rssi}")
-                if (name == "SmartScreen" || result.device.address == "CC:68:C7:91:30:C2") {
+                val name = result.scanRecord?.deviceName ?: result.device.name ?: "(无名称)"
+                val addr = result.device.address ?: ""
+                Log.d(TAG, "扫描: $name $addr RSSI:${result.rssi}")
+                if (name == "SmartScreen" || name.contains("Smart") || addr == "CC:68:C7:91:30:C2") {
                     scanner.stopScan(this)
+                    Log.i(TAG, "找到 SmartScreen! 连接中...")
                     gatt = result.device.connectGatt(this@MainActivity, false, gattCallback)
                 }
             }
+            override fun onScanFailed(errorCode: Int) {
+                Log.e(TAG, "BLE扫描失败! errorCode=$errorCode")
+            }
         })
-    }
 
     // ================= BLE 广播 (让手表能扫到手机) =================
     private var advertiser: BluetoothLeAdvertiser? = null

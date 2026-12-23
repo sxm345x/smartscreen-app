@@ -122,7 +122,7 @@ class MainActivity : AppCompatActivity() {
         requestPermissions()
         startCallListener()
         startStepCounter()
-        startPhoneAdvertising()
+
         // 界面上的「连接」按钮调用 connect()
     }
 

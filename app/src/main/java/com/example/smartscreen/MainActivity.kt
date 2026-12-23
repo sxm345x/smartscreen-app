@@ -114,6 +114,13 @@ class MainActivity : AppCompatActivity() {
     // 搜索平台: "kugou" | "qishui" | "netease"
     private var platform = "kugou"
 
+    // UI 状态
+    private var tvStatus: android.widget.TextView? = null
+    private fun setStatus(s: String) {
+        tvStatus?.text = s
+        Log.i(TAG, "状态: $s")
+    }
+
     // 微信消息
     private val wechatChats = mutableMapOf<String, MutableList<Pair<Long, String>>>() // sender → [(time, msg)]
     data class WechatChat(val sender: String, val lastMsg: String, val count: Int)
@@ -203,6 +210,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         instance = this
+        tvStatus = findViewById(R.id.tvStatus)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         sessionManager = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
         requestPermissions()
@@ -249,22 +257,37 @@ class MainActivity : AppCompatActivity() {
     // ================= BLE =================
     @SuppressLint("MissingPermission")
     fun connect() {
-        val scanner = BluetoothAdapter.getDefaultAdapter().bluetoothLeScanner
-        scanner.startScan(object : ScanCallback() {
-            override fun onScanResult(callbackType: Int, result: ScanResult) {
-                val name = result.scanRecord?.deviceName ?: result.device.name ?: "(无名称)"
-                val addr = result.device.address ?: ""
-                Log.d(TAG, "扫描: $name $addr RSSI:${result.rssi}")
-                if (name == "SmartScreen" || name.contains("Smart") || addr == "CC:68:C7:91:30:C2") {
-                    scanner.stopScan(this)
-                    Log.i(TAG, "找到 SmartScreen! 连接中...")
-                    gatt = result.device.connectGatt(this@MainActivity, false, gattCallback)
+        setStatus("扫描中...")
+        try {
+            val adapter = BluetoothAdapter.getDefaultAdapter()
+            if (adapter == null) { setStatus("本机不支持蓝牙"); return }
+            if (!adapter.isEnabled) { setStatus("请先开启蓝牙"); return }
+            val scanner = adapter.bluetoothLeScanner
+            scanner.startScan(object : ScanCallback() {
+                override fun onScanResult(callbackType: Int, result: ScanResult) {
+                    val name = result.scanRecord?.deviceName ?: result.device.name ?: "(无名称)"
+                    val addr = result.device.address ?: ""
+                    Log.d(TAG, "扫描: $name $addr RSSI:${result.rssi}")
+                    if (name == "SmartScreen" || name.contains("Smart") || addr.equals("CC:68:C7:91:30:C2", true)) {
+                        scanner.stopScan(this)
+                        setStatus("找到 SmartScreen, 连接中...")
+                        gatt = result.device.connectGatt(this@MainActivity, false, gattCallback)
+                    }
                 }
-            }
-            override fun onScanFailed(errorCode: Int) {
-                Log.e(TAG, "BLE扫描失败! errorCode=$errorCode")
-            }
-        })
+                override fun onScanFailed(errorCode: Int) {
+                    setStatus("扫描失败 code=$errorCode")
+                    Log.e(TAG, "BLE扫描失败! errorCode=$errorCode")
+                }
+            })
+            Log.i(TAG, "BLE扫描已启动")
+        } catch (e: SecurityException) {
+            setStatus("缺少蓝牙/定位权限")
+            Log.e(TAG, "权限不足: ${e.message}")
+        } catch (e: Exception) {
+            setStatus("连接异常: ${e.message}")
+            Log.e(TAG, "连接异常: ${e.message}")
+        }
+    }
 
     // ================= BLE 广播 (让手表能扫到手机) =================
     private var advertiser: BluetoothLeAdvertiser? = null
@@ -320,17 +343,22 @@ class MainActivity : AppCompatActivity() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                setStatus("已连接, 发现服务中...")
                 g.requestMtu(512)  // 相机帧需要大 MTU
                 g.discoverServices()
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                setStatus("未连接")
+                gatt = null
             }
         }
 
         @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            val svc = g.getService(SERVICE_UUID) ?: return
+            val svc = g.getService(SERVICE_UUID) ?: run { setStatus("未找到 GATT 服务"); return }
             writeChar = svc.getCharacteristic(WRITE_UUID)
             notifyChar = svc.getCharacteristic(NOTIFY_UUID)
             camChar = svc.getCharacteristic(CAM_UUID)
+            setStatus("已连接 ✓")
             notifyChar?.let { c ->
                 g.setCharacteristicNotification(c, true)
                 val d = c.getDescriptor(CCCD_UUID)

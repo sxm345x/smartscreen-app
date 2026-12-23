@@ -458,8 +458,7 @@ class MainActivity : AppCompatActivity() {
                 val recorder = Recorder.Builder()
                     .setQualitySelector(
                         androidx.camera.video.QualitySelector.from(
-                            androidx.camera.video.Quality.SD,
-                            androidx.camera.video.Quality.HD
+                            androidx.camera.video.Quality.SD
                         )
                     ).build()
                 val video = VideoCapture.withOutput(recorder)

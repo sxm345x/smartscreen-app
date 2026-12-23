@@ -21,8 +21,13 @@ import android.util.Log
  */
 class MediaNotificationListener : NotificationListenerService() {
 
+    companion object {
+        private const val TAG = "SmartScreen"
+        private const val WECHAT_PKG = "com.tencent.mm"
+        @Volatile var lastWechatNotification: StatusBarNotification? = null
+    }
+
     override fun onListenerConnected() {
-        // 初次连接时, 把当前活跃会话交给 Activity
         val sessions = getSystemService(MediaSessionManager::class.java)
             .getActiveSessions(ComponentName(this, MediaNotificationListener::class.java))
         val token = sessions.firstOrNull()?.sessionToken
@@ -32,7 +37,24 @@ class MediaNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        // 通知出现时刷新活跃会话(某些 App 播放才会注册会话)
+        if (sbn == null) return
+        // 微信消息
+        if (sbn.packageName == WECHAT_PKG) {
+            lastWechatNotification = sbn
+            val extras = sbn.notification.extras
+            val title = extras.getString("android.title") ?: ""
+            val text  = extras.getCharSequence("android.text")?.toString() ?: ""
+
+            // 语音/视频通话
+            if (sbn.notification.category == android.app.Notification.CATEGORY_CALL ||
+                title.contains("来电") || title.contains("通话") ||
+                text.contains("语音通话") || text.contains("视频通话")) {
+                MainActivity.instance?.onWechatCall(title, text)
+            } else if (title.isNotEmpty() && text.isNotEmpty()) {
+                MainActivity.instance?.onWechatMessage(title, text)
+            }
+        }
+        // 音乐会话
         val sessions = getSystemService(MediaSessionManager::class.java)
             .getActiveSessions(ComponentName(this, MediaNotificationListener::class.java))
         val token = sessions.firstOrNull()?.sessionToken
@@ -41,5 +63,15 @@ class MediaNotificationListener : NotificationListenerService() {
         }
     }
 
-    override fun onNotificationRemoved(sbn: StatusBarNotification?) {}
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        if (sbn?.packageName == WECHAT_PKG) {
+            // 通话结束
+            if (sbn.notification.category == android.app.Notification.CATEGORY_CALL) {
+                MainActivity.instance?.sendToWatch("WCE:")
+            }
+            if (lastWechatNotification?.key == sbn.key) {
+                lastWechatNotification = null
+            }
+        }
+    }
 }

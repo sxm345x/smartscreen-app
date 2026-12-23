@@ -114,6 +114,91 @@ class MainActivity : AppCompatActivity() {
     // 搜索平台: "kugou" | "qishui" | "netease"
     private var platform = "kugou"
 
+    // 微信消息
+    private val wechatChats = mutableMapOf<String, MutableList<Pair<Long, String>>>() // sender → [(time, msg)]
+    data class WechatChat(val sender: String, val lastMsg: String, val count: Int)
+
+    fun onWechatMessage(sender: String, msg: String) {
+        val list = wechatChats.getOrPut(sender) { mutableListOf() }
+        val now = System.currentTimeMillis()
+        if (list.any { it.second == msg && now - it.first < 10000 }) return
+        list.add(Pair(now, msg))
+        if (list.size > 50) list.removeAt(0)
+        sendToWatch("W:$sender|$msg")
+    }
+
+    private fun sendWechatChatList() {
+        val chats = wechatChats.entries
+            .map { WechatChat(it.key, it.value.lastOrNull()?.second ?: "", it.value.size) }
+            .sortedByDescending { wechatChats[it.sender]?.lastOrNull()?.first ?: 0L }
+        for (c in chats) {
+            sendToWatch("WL:${c.sender}|${c.lastMsg}(${c.count})")
+        }
+        sendToWatch("WLE:")
+    }
+
+    // 微信通话
+    fun onWechatCall(title: String, text: String) {
+        sendToWatch("WC:$title|$text")  // WC:来电人|语音通话/视频通话
+    }
+
+    // 微信回复(调用通知的快捷回复)
+    private fun replyWechat(data: String) {
+        val parts = data.split("|", limit = 2)
+        if (parts.size < 2) return
+        val sender = parts[0]
+        val text = parts[1]
+        // 用最新的微信通知的 reply action
+        val sbn = MediaNotificationListener.lastWechatNotification
+        if (sbn != null) {
+            val actions = sbn.notification.actions
+            if (actions != null) {
+                for (action in actions) {
+                    val inputs = action.remoteInputs
+                    if (inputs != null && inputs.isNotEmpty()) {
+                        val reply = android.os.Bundle().apply {
+                            putCharSequence(inputs[0].resultKey, text)
+                        }
+                        try {
+                            action.actionIntent.send(this, 0, null, null, null, null, reply)
+                            Log.i(TAG, "WeChat reply sent to $sender: $text")
+                        } catch (e: Exception) {
+                            Log.e(TAG, "WeChat reply failed: ${e.message}")
+                        }
+                        return
+                    }
+                }
+            }
+        }
+        Log.w(TAG, "WeChat reply: no actionable notification found")
+    }
+
+    // 微信通话接听/拒绝
+    private fun wechatCallAction(which: String) {
+        val sbn = MediaNotificationListener.lastWechatNotification ?: run {
+            Log.w(TAG, "WeChat call: no notification")
+            return
+        }
+        val actions = sbn.notification.actions
+        if (actions != null) {
+            val keys = if (which == "ANSWER") arrayOf("接听", "answer", "accept", "接") 
+                       else arrayOf("拒绝", "reject", "decline", "挂断", "拒")
+            for (action in actions) {
+                val label = action.title?.toString()?.lowercase() ?: ""
+                if (keys.any { label.contains(it) }) {
+                    try {
+                        action.actionIntent.send()
+                        Log.i(TAG, "WeChat call $which: ${action.title}")
+                    } catch (e: Exception) {
+                        Log.e(TAG, "WeChat call $which failed: ${e.message}")
+                    }
+                    return
+                }
+            }
+        }
+        Log.w(TAG, "WeChat call $which: no matching action")
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -251,6 +336,7 @@ class MainActivity : AppCompatActivity() {
             startGps()
             refreshNowPlaying()
             sendStepsOnce()
+            sendWechatChatList()
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
@@ -267,7 +353,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun sendToWatch(data: String) {
+    fun sendToWatch(data: String) {
         val c = writeChar ?: return
         c.value = data.toByteArray(Charsets.UTF_8)
         c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
@@ -296,6 +382,10 @@ class MainActivity : AppCompatActivity() {
             cmd == "cam:zoom:out" -> zoomOut()
             cmd == "cam:recstart" -> startRecording()
             cmd == "cam:recstop" -> stopRecording()
+            cmd == "wcl:" -> sendWechatChatList()
+            cmd.startsWith("wr:") -> replyWechat(cmd.substringAfter("wr:"))
+            cmd == "wcall:answer" -> wechatCallAction("ANSWER")
+            cmd == "wcall:reject" -> wechatCallAction("REJECT")
         }
     }
 

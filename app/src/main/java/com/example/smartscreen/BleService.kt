@@ -13,6 +13,7 @@ import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.net.Uri
 import android.os.*
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -115,7 +116,34 @@ class BleService : Service() {
             if (c.uuid == NOTIFY_UUID) {
                 val cmd = String(c.value ?: return)
                 Log.d(TAG, "Notify: $cmd")
+                handleCommand(cmd)
             }
+        }
+    }
+
+    // ---------- 命令处理(手表 -> 手机) ----------
+
+    private fun handleCommand(cmd: String) {
+        when {
+            cmd.startsWith("dial:") -> {
+                val number = cmd.removePrefix("dial:")
+                dialNumber(number)
+            }
+            // 来电接听/挂断需系统权限(TelecomManager/root), 普通 App 受限, 后续研究
+            // 音乐控制需 MediaSession 权限, 后续实现
+            else -> Log.d(TAG, "未处理的命令: $cmd")
+        }
+    }
+
+    private fun dialNumber(number: String) {
+        try {
+            // ACTION_DIAL 跳转系统拨号界面(免权限, 用户确认后拨出)
+            val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$number"))
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            Log.i(TAG, "拨号请求: $number")
+        } catch (e: Exception) {
+            Log.e(TAG, "拨号失败: ${e.message}")
         }
     }
 

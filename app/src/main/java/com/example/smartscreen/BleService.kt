@@ -321,14 +321,22 @@ class BleService : Service() {
         if (gpsRunning) return
         locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         try {
+            // GPS 卫星定位(户外精确)
             locationManager?.requestLocationUpdates(
                 LocationManager.GPS_PROVIDER,
                 GPS_INTERVAL_MS, 5f,
                 gpsListener,
                 mainLooper
             )
+            // 网络定位(室内/WiFi/基站, 快速兜底)
+            locationManager?.requestLocationUpdates(
+                LocationManager.NETWORK_PROVIDER,
+                GPS_INTERVAL_MS, 5f,
+                gpsListener,
+                mainLooper
+            )
             gpsRunning = true
-            Log.i(TAG, "GPS started (interval=${GPS_INTERVAL_MS}ms)")
+            Log.i(TAG, "GPS + 网络定位已启动 (interval=${GPS_INTERVAL_MS}ms)")
         } catch (e: SecurityException) {
             Log.e(TAG, "GPS permission: ${e.message}")
         }

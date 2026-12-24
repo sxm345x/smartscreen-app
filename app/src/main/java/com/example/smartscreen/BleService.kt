@@ -375,7 +375,9 @@ class BleService : Service() {
 
     private val gpsListener = object : LocationListener {
         override fun onLocationChanged(loc: Location) {
-            val latLng = "%.6f,%.6f".format(loc.latitude, loc.longitude)
+            // 4 位小数 ≈ 11 米精度, 导航/天气足够; 关键: 19 字节 < BLE 默认 MTU 20 字节,
+            // 即使 MTU 未协商也能一次写入(6 位小数 22 字节会写失败导致手表收不到定位)
+            val latLng = "%.4f,%.4f".format(loc.latitude, loc.longitude)
             sendToWatch(latLng)
             Log.d(TAG, "GPS sent: $latLng")
         }

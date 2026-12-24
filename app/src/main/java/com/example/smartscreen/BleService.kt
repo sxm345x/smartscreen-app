@@ -315,7 +315,6 @@ class BleService : Service() {
         Log.i(TAG, "Connecting to ${device.address}")
         saveDeviceAddress(device.address)
         broadcastStatus("连接中...")
-        clearBond(device)
         // autoConnect=true: 断开后系统自动重连(后台也可靠)
         gatt = device.connectGatt(this, true, gattCallback)
     }
@@ -327,7 +326,6 @@ class BleService : Service() {
             val adapter = BluetoothAdapter.getDefaultAdapter() ?: return
             val device = adapter.getRemoteDevice(addr)
             Log.i(TAG, "自动连接已保存设备 $addr")
-            clearBond(device)
             gatt = device.connectGatt(this, true, gattCallback)
         } catch (e: Exception) {
             Log.e(TAG, "自动连接失败: ${e.message}")
@@ -452,6 +450,18 @@ class BleService : Service() {
             .setOngoing(true)
             .build()
         startForeground(NOTIFICATION_ID, n)
+        // 一次性清除旧配对(旧 SC bond 与手表 Just Works 冲突): 只在首次启动执行一次, 之后 bond 持久化自动重连不再删配对
+        val prefs = getSharedPreferences("ble", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("bond_cleared_v1", false)) {
+            val addr = getSavedDeviceAddress()
+            if (addr != null) {
+                try {
+                    val d = BluetoothAdapter.getDefaultAdapter()?.getRemoteDevice(addr)
+                    if (d?.bondState == BluetoothDevice.BOND_BONDED) clearBond(d)
+                } catch (e: Exception) { Log.e(TAG, "clearBond once: ${e.message}") }
+            }
+            prefs.edit().putBoolean("bond_cleared_v1", true).apply()
+        }
         // 优先连接已保存设备(autoConnect 后台可靠), 否则扫描
         connectToSaved()
     }

@@ -284,8 +284,25 @@ class BleService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // 确保前台运行
+        // 确保前台运行 + 服务被杀后系统重启
         return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // 用户从最近任务划掉 APP 时, 重启前台服务保持后台运行
+        try {
+            val restartIntent = Intent(applicationContext, BleService::class.java)
+            restartIntent.setPackage(packageName)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(restartIntent)
+            } else {
+                startService(restartIntent)
+            }
+            Log.i(TAG, "onTaskRemoved: 重启服务")
+        } catch (e: Exception) {
+            Log.e(TAG, "onTaskRemoved 重启失败: ${e.message}")
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

@@ -177,6 +177,18 @@ class BleService : Service() {
         }
     }
 
+    // 蓝牙开关状态监听: 蓝牙重新打开后自动重连(用户"重启蓝牙后早点打开 App"的痛点)
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            if (state == BluetoothAdapter.STATE_ON) {
+                Log.i(TAG, "蓝牙已开启, 自动重连")
+                connectToSaved()
+            }
+        }
+    }
+
     // ---------- 命令处理(手表 -> 手机) ----------
 
     private fun handleCommand(cmd: String) {
@@ -315,8 +327,9 @@ class BleService : Service() {
         Log.i(TAG, "Connecting to ${device.address}")
         saveDeviceAddress(device.address)
         broadcastStatus("连接中...")
-        // autoConnect=true: 断开后系统自动重连(后台也可靠)
-        gatt = device.connectGatt(this, true, gattCallback)
+        // autoConnect=false: 直接连接 + 断开后 scheduleReconnect 定时重连(后台可靠;
+        // autoConnect=true 在后台服务里会挂起不真正连, 导致"重启后不自动连接")
+        gatt = device.connectGatt(this, false, gattCallback)
     }
 
     @SuppressLint("MissingPermission")
@@ -326,7 +339,7 @@ class BleService : Service() {
             val adapter = BluetoothAdapter.getDefaultAdapter() ?: return
             val device = adapter.getRemoteDevice(addr)
             Log.i(TAG, "自动连接已保存设备 $addr")
-            gatt = device.connectGatt(this, true, gattCallback)
+            gatt = device.connectGatt(this, false, gattCallback)
         } catch (e: Exception) {
             Log.e(TAG, "自动连接失败: ${e.message}")
             startScanning()
@@ -433,6 +446,7 @@ class BleService : Service() {
         instance = this
         createNotificationChannel()
         registerReceiver(bondReceiver, IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED))
+        registerReceiver(bluetoothStateReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
         // 监听媒体会话(音乐遥控)
         try {
             val msm = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
@@ -493,6 +507,7 @@ class BleService : Service() {
     override fun onDestroy() {
         instance = null
         try { unregisterReceiver(bondReceiver) } catch (_: Exception) {}
+        try { unregisterReceiver(bluetoothStateReceiver) } catch (_: Exception) {}
         try {
             val msm = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
             msm.removeOnActiveSessionsChangedListener(mediaSessionsListener)

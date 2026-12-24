@@ -110,10 +110,10 @@ class BleService : Service() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 Log.i(TAG, "Connected")
-                broadcastStatus("已连接, 发现服务中...")
-                // 协商更大 MTU: GPS 数据 "lat,lng"(22字节) 超过默认 MTU 20 字节会写失败
+                broadcastStatus("已连接, 协商 MTU 中...")
+                // 标准流程: 连接后先 requestMtu, 完成后在 onMtuChanged 里再 discoverServices。
+                // 绝不能在这里连续调 discoverServices —— MTU 协商未完成就发现服务会与配对竞争, 导致加密超时/反复连接
                 g.requestMtu(247)
-                g.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 Log.i(TAG, "Disconnected")
                 connected = false
@@ -122,6 +122,12 @@ class BleService : Service() {
                 broadcastStatus("未连接")
                 scheduleReconnect()
             }
+        }
+
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            Log.i(TAG, "MTU negotiated: $mtu (status=$status)")
+            // MTU 协商完成后(无论成败)再发现服务
+            g.discoverServices()
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {

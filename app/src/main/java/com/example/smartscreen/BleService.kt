@@ -405,9 +405,10 @@ class BleService : Service() {
 
     private val gpsListener = object : LocationListener {
         override fun onLocationChanged(loc: Location) {
-            // 4 位小数 ≈ 11 米精度, 导航/天气足够; 关键: 19 字节 < BLE 默认 MTU 20 字节,
-            // 即使 MTU 未协商也能一次写入(6 位小数 22 字节会写失败导致手表收不到定位)
-            val latLng = "%.4f,%.4f".format(loc.latitude, loc.longitude)
+            // 4 位小数 ≈ 11 米精度; 加 bearing(方向角, 度) 供手表旋转定位箭头
+            // 格式 lat,lng,bearing: "40.1012,116.3080,180" = 20 字节, MTU 256 足够
+            val bearing = if (loc.hasBearing()) loc.bearing else 0f
+            val latLng = "%.4f,%.4f,%.0f".format(loc.latitude, loc.longitude, bearing)
             sendToWatch(latLng)
             Log.d(TAG, "GPS sent: $latLng")
         }

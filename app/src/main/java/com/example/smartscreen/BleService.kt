@@ -81,15 +81,9 @@ class BleService : Service() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 Log.i(TAG, "Connected")
-                broadcastStatus("已连接, 配对中...")
-                val device = g.device
-                if (device.bondState == BluetoothDevice.BOND_NONE) {
-                    // 手表端有配对确认, 触发配对(手表弹同意/拒绝, Just Works 自动完成)
-                    device.createBond()
-                } else {
-                    // 已绑定, 直接发现服务
-                    g.discoverServices()
-                }
+                broadcastStatus("已连接, 发现服务中...")
+                // 不显式 createBond: 访问加密特征(写 CCCD)时系统自动触发配对
+                g.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 Log.i(TAG, "Disconnected")
                 connected = false
@@ -128,7 +122,7 @@ class BleService : Service() {
         }
     }
 
-    // 配对状态监听: 配对完成 -> 发现服务; 配对取消 -> 重连
+    // 配对状态监听: 仅记录状态, 重连由 DISCONNECTED 事件统一处理(避免反复配对循环)
     private val bondReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
@@ -136,13 +130,11 @@ class BleService : Service() {
             when (device?.bondState) {
                 BluetoothDevice.BOND_BONDED -> {
                     Log.i(TAG, "已配对 ${device.address}")
-                    broadcastStatus("已配对, 发现服务中...")
-                    gatt?.discoverServices()
+                    broadcastStatus("已配对 ✓")
                 }
                 BluetoothDevice.BOND_NONE -> {
                     Log.i(TAG, "配对取消/失败")
                     broadcastStatus("配对未确认")
-                    scheduleReconnect()
                 }
             }
         }

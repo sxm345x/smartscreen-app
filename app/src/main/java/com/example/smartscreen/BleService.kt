@@ -304,6 +304,13 @@ class BleService : Service() {
         Log.i(TAG, "Connecting to ${device.address}")
         saveDeviceAddress(device.address)
         broadcastStatus("连接中...")
+        // 清除旧配对: 旧 SC bond 与手表 Legacy 模式冲突会导致 1292 加密失败
+        try {
+            if (device.bondState == BluetoothDevice.BOND_BONDED) {
+                device.removeBond()
+                Log.i(TAG, "已清除旧配对, 将重新配对")
+            }
+        } catch (e: Exception) { Log.e(TAG, "removeBond: ${e.message}") }
         // autoConnect=true: 断开后系统自动重连(后台也可靠)
         gatt = device.connectGatt(this, true, gattCallback)
     }
@@ -315,6 +322,12 @@ class BleService : Service() {
             val adapter = BluetoothAdapter.getDefaultAdapter() ?: return
             val device = adapter.getRemoteDevice(addr)
             Log.i(TAG, "自动连接已保存设备 $addr")
+            // 清除旧配对, 避免旧 SC bond 导致加密失败
+            try {
+                if (device.bondState == BluetoothDevice.BOND_BONDED) {
+                    device.removeBond()
+                }
+            } catch (e: Exception) { Log.e(TAG, "removeBond: ${e.message}") }
             gatt = device.connectGatt(this, true, gattCallback)
         } catch (e: Exception) {
             Log.e(TAG, "自动连接失败: ${e.message}")

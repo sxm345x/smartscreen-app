@@ -13,6 +13,11 @@ import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.media.AudioManager
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
+import android.media.MediaMetadata
 import android.net.Uri
 import android.os.*
 import android.util.Log
@@ -58,6 +63,29 @@ class BleService : Service() {
     // ---------- GPS ----------
     private var locationManager: LocationManager? = null
     private var gpsRunning = false
+
+    // ---------- 音乐遥控 ----------
+    private var mediaController: MediaController? = null
+    private val mediaCallback = object : MediaController.Callback() {
+        override fun onMetadataChanged(metadata: MediaMetadata?) {
+            if (metadata == null) return
+            val title = metadata.getString(MediaMetadata.METADATA_KEY_TITLE) ?: return
+            val artist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: ""
+            sendToWatch("M:$title|$artist")
+        }
+    }
+    private val mediaSessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
+        mediaController?.unregisterCallback(mediaCallback)
+        mediaController = controllers.firstOrNull()
+        mediaController?.registerCallback(mediaCallback)
+        Log.i(TAG, "活跃媒体会话: ${mediaController?.packageName}")
+        // 推送当前歌名给手表
+        mediaController?.metadata?.let { md ->
+            val title = md.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
+            val artist = md.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: ""
+            sendToWatch("M:$title|$artist")
+        }
+    }
 
     private val scanCallback = @SuppressLint("MissingPermission")
     object : ScanCallback() {
@@ -148,10 +176,71 @@ class BleService : Service() {
                 val number = cmd.removePrefix("dial:")
                 dialNumber(number)
             }
+            cmd == "toggle" -> musicToggle()
+            cmd == "next" -> musicNext()
+            cmd == "prev" -> musicPrev()
+            cmd == "vol+" -> musicVolume(true)
+            cmd == "vol-" -> musicVolume(false)
+            cmd.startsWith("play:") -> musicPlay(cmd.removePrefix("play:").toIntOrNull())
             // 来电接听/挂断需系统权限(TelecomManager/root), 普通 App 受限, 后续研究
-            // 音乐控制需 MediaSession 权限, 后续实现
             else -> Log.d(TAG, "未处理的命令: $cmd")
         }
+    }
+
+    // ---------- 音乐遥控 ----------
+
+    @SuppressLint("MissingPermission")
+    private fun ensureMediaController() {
+        try {
+            val msm = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+            val cn = ComponentName(this, MediaNotificationListener::class.java)
+            val sessions = msm.getActiveSessions(cn)
+            mediaController = sessions.firstOrNull()
+            if (mediaController == null) Log.w(TAG, "无活跃媒体会话")
+        } catch (e: Exception) {
+            Log.e(TAG, "获取媒体会话失败: ${e.message}")
+        }
+    }
+
+    private fun musicToggle() {
+        ensureMediaController()
+        val tc = mediaController?.transportControls ?: run { Log.w(TAG, "无媒体会话"); return }
+        val playing = mediaController?.playbackState?.state == PlaybackState.STATE_PLAYING
+        if (playing) tc.pause() else tc.play()
+        Log.i(TAG, "音乐 ${if (playing) "暂停" else "播放"}")
+    }
+
+    private fun musicNext() {
+        ensureMediaController()
+        mediaController?.transportControls?.skipToNext()
+    }
+
+    private fun musicPrev() {
+        ensureMediaController()
+        mediaController?.transportControls?.skipToPrevious()
+    }
+
+    private fun musicVolume(up: Boolean) {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        am.adjustStreamVolume(
+            AudioManager.STREAM_MUSIC,
+            if (up) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,
+            0
+        )
+    }
+
+    private fun musicPlay(idx: Int?) {
+        ensureMediaController()
+        val tc = mediaController?.transportControls ?: return
+        if (idx != null) {
+            val queue = mediaController?.queue
+            if (queue != null && idx in queue.indices) {
+                tc.skipToQueueItem(queue[idx].queueId)
+                tc.play()
+                return
+            }
+        }
+        tc.play()
     }
 
     private fun dialNumber(number: String) {
@@ -290,6 +379,14 @@ class BleService : Service() {
         instance = this
         createNotificationChannel()
         registerReceiver(bondReceiver, IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED))
+        // 监听媒体会话(音乐遥控)
+        try {
+            val msm = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+            val cn = ComponentName(this, MediaNotificationListener::class.java)
+            msm.addOnActiveSessionsChangedListener(mediaSessionsListener, cn)
+        } catch (e: Exception) {
+            Log.e(TAG, "注册媒体会话监听失败: ${e.message}")
+        }
         // 前台 Service（防止系统杀）
         val n = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("SmartScreen")
@@ -330,6 +427,10 @@ class BleService : Service() {
     override fun onDestroy() {
         instance = null
         try { unregisterReceiver(bondReceiver) } catch (_: Exception) {}
+        try {
+            val msm = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+            msm.removeOnActiveSessionsChangedListener(mediaSessionsListener)
+        } catch (_: Exception) {}
         stopScanning()
         stopGps()
         gatt?.close()

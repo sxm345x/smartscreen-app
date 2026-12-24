@@ -77,7 +77,7 @@ class BleService : Service() {
     }
     private val mediaSessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
         mediaController?.unregisterCallback(mediaCallback)
-        mediaController = controllers.firstOrNull()
+        mediaController = controllers?.firstOrNull()
         mediaController?.registerCallback(mediaCallback)
         Log.i(TAG, "活跃媒体会话: ${mediaController?.packageName}")
         // 推送当前歌名给手表
@@ -196,7 +196,7 @@ class BleService : Service() {
             val msm = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
             val cn = ComponentName(this, MediaNotificationListener::class.java)
             val sessions = msm.getActiveSessions(cn)
-            mediaController = sessions.firstOrNull()
+            mediaController = sessions?.firstOrNull()
             if (mediaController == null) Log.w(TAG, "无活跃媒体会话")
         } catch (e: Exception) {
             Log.e(TAG, "获取媒体会话失败: ${e.message}")

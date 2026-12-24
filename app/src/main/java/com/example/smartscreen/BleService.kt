@@ -30,7 +30,6 @@ class BleService : Service() {
         const val CHANNEL_ID = "smartscreen_ble"
         const val NOTIFICATION_ID = 1
 
-        // 状态广播
         const val ACTION_STATUS = "com.example.smartscreen.STATUS"
         const val EXTRA_STATUS = "status"
 
@@ -38,11 +37,14 @@ class BleService : Service() {
         private val RECONNECT_DELAY_MS = 5000L
         private val GPS_INTERVAL_MS = 10000L
 
-        // BLE UUID
         val SERVICE_UUID = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb")
         val WRITE_UUID   = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb")
         val NOTIFY_UUID  = UUID.fromString("0000ffe2-0000-1000-8000-00805f9b34fb")
         val CCCD_UUID    = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+        // 供外部模块(MediaNotificationListener)调用的静态写入
+        @Volatile private var instance: BleService? = null
+        fun send(data: String) { instance?.sendToWatch(data) }
     }
 
     // ---------- BLE ----------
@@ -238,6 +240,7 @@ class BleService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         createNotificationChannel()
         // 前台 Service（防止系统杀）
         val n = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -260,6 +263,7 @@ class BleService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        instance = null
         stopScanning()
         stopGps()
         gatt?.close()

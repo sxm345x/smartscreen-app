@@ -111,7 +111,8 @@ class BleService : Service() {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 Log.i(TAG, "Connected")
                 broadcastStatus("已连接, 发现服务中...")
-                // 不显式 createBond: 访问加密特征(写 CCCD)时系统自动触发配对
+                // 协商更大 MTU: GPS 数据 "lat,lng"(22字节) 超过默认 MTU 20 字节会写失败
+                g.requestMtu(247)
                 g.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 Log.i(TAG, "Disconnected")

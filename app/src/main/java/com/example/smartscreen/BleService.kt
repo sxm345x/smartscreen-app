@@ -1,0 +1,282 @@
+package com.example.smartscreen
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.*
+import android.bluetooth.*
+import android.bluetooth.le.*
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.*
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import java.util.UUID
+
+/**
+ * 前台 Service: 后台自动扫描 SmartScreen、自动连接、自动推送 GPS 定位。
+ * 手表开机后无需手动操作 App，Service 自动完成连接 + 数据同步。
+ */
+class BleService : Service() {
+
+    companion object {
+        const val TAG = "SmartScreenBle"
+        const val CHANNEL_ID = "smartscreen_ble"
+        const val NOTIFICATION_ID = 1
+
+        // 状态广播
+        const val ACTION_STATUS = "com.example.smartscreen.STATUS"
+        const val EXTRA_STATUS = "status"
+
+        private val SCAN_TIMEOUT_MS = 15000L
+        private val RECONNECT_DELAY_MS = 5000L
+        private val GPS_INTERVAL_MS = 10000L
+
+        // BLE UUID
+        val SERVICE_UUID = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb")
+        val WRITE_UUID   = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb")
+        val NOTIFY_UUID  = UUID.fromString("0000ffe2-0000-1000-8000-00805f9b34fb")
+        val CCCD_UUID    = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+    }
+
+    // ---------- BLE ----------
+    private var bleScanner: BluetoothLeScanner? = null
+    private var gatt: BluetoothGatt? = null
+    private var writeChar: BluetoothGattCharacteristic? = null
+    private var connected = false
+    private var scanning = false
+
+    // ---------- GPS ----------
+    private var locationManager: LocationManager? = null
+    private var gpsRunning = false
+
+    private val scanCallback = @SuppressLint("MissingPermission")
+    object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            val device = result.device
+            val name = device.name ?: return
+            if (name == "SmartScreen") {
+                Log.i(TAG, "Found SmartScreen: ${device.address}")
+                stopScanning()
+                connectTo(device)
+            }
+        }
+        override fun onScanFailed(errorCode: Int) {
+            Log.e(TAG, "Scan failed: $errorCode")
+            scheduleReconnect()
+        }
+    }
+
+    private val gattCallback = @SuppressLint("MissingPermission")
+    object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                Log.i(TAG, "Connected")
+                broadcastStatus("已连接, 发现服务中...")
+                g.discoverServices()
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                Log.i(TAG, "Disconnected")
+                connected = false
+                gatt = null
+                writeChar = null
+                broadcastStatus("未连接")
+                scheduleReconnect()
+            }
+        }
+
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            val svc = g.getService(SERVICE_UUID) ?: run {
+                broadcastStatus("未找到 GATT 服务"); return
+            }
+            writeChar = svc.getCharacteristic(WRITE_UUID)
+            val notifyChar = svc.getCharacteristic(NOTIFY_UUID)
+            connected = true
+            broadcastStatus("已连接 ✓")
+            notifyChar?.let { c ->
+                g.setCharacteristicNotification(c, true)
+                val d = c.getDescriptor(CCCD_UUID)
+                d?.let {
+                    it.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    g.writeDescriptor(it)
+                }
+            }
+            startGps()
+        }
+
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
+            if (c.uuid == NOTIFY_UUID) {
+                val cmd = String(c.value ?: return)
+                Log.d(TAG, "Notify: $cmd")
+            }
+        }
+    }
+
+    // ---------- 连接管理 ----------
+
+    @SuppressLint("MissingPermission")
+    private fun startScanning() {
+        if (scanning) return
+        val adapter = BluetoothAdapter.getDefaultAdapter() ?: return
+        if (!adapter.isEnabled) {
+            scheduleReconnect()
+            return
+        }
+        bleScanner = adapter.bluetoothLeScanner
+        try {
+            bleScanner?.startScan(scanCallback)
+            scanning = true
+            Log.i(TAG, "Scanning for SmartScreen...")
+            broadcastStatus("扫描中...")
+            // 超时后停止扫描并重试
+            handler.postDelayed({
+                if (scanning) {
+                    stopScanning()
+                    scheduleReconnect()
+                }
+            }, SCAN_TIMEOUT_MS)
+        } catch (e: SecurityException) {
+            Log.e(TAG, "Scan permission: ${e.message}")
+            scheduleReconnect()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopScanning() {
+        scanning = false
+        try { bleScanner?.stopScan(scanCallback) } catch (_: Exception) {}
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectTo(device: BluetoothDevice) {
+        Log.i(TAG, "Connecting to ${device.address}")
+        broadcastStatus("已连接, 发现服务中...")
+        gatt = device.connectGatt(this, false, gattCallback)
+    }
+
+    private fun scheduleReconnect() {
+        stopGps()
+        handler.removeCallbacks(reconnectRunnable)
+        handler.postDelayed(reconnectRunnable, RECONNECT_DELAY_MS)
+    }
+
+    private val reconnectRunnable = Runnable { startScanning() }
+
+    @SuppressLint("MissingPermission")
+    fun sendToWatch(data: String) {
+        val c = writeChar ?: run { Log.w(TAG, "writeChar null, skip"); return }
+        c.value = data.toByteArray(Charsets.UTF_8)
+        c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        gatt?.writeCharacteristic(c)
+    }
+
+    // ---------- GPS 定位推送 ----------
+
+    @SuppressLint("MissingPermission")
+    private fun startGps() {
+        if (gpsRunning) return
+        locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        try {
+            locationManager?.requestLocationUpdates(
+                LocationManager.GPS_PROVIDER,
+                GPS_INTERVAL_MS, 5f,
+                gpsListener,
+                mainLooper
+            )
+            gpsRunning = true
+            Log.i(TAG, "GPS started (interval=${GPS_INTERVAL_MS}ms)")
+        } catch (e: SecurityException) {
+            Log.e(TAG, "GPS permission: ${e.message}")
+        }
+    }
+
+    private fun stopGps() {
+        gpsRunning = false
+        try { locationManager?.removeUpdates(gpsListener) } catch (_: Exception) {}
+    }
+
+    private val gpsListener = object : LocationListener {
+        override fun onLocationChanged(loc: Location) {
+            val latLng = "%.6f,%.6f".format(loc.latitude, loc.longitude)
+            sendToWatch(latLng)
+            Log.d(TAG, "GPS sent: $latLng")
+        }
+        override fun onProviderDisabled(provider: String) {}
+        override fun onProviderEnabled(provider: String) {}
+    }
+
+    // ---------- 状态广播 ----------
+
+    private fun broadcastStatus(status: String) {
+        val intent = Intent(ACTION_STATUS).putExtra(EXTRA_STATUS, status)
+        sendBroadcast(intent)
+        updateNotification(status)
+    }
+
+    private fun updateNotification(status: String) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val n = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("SmartScreen")
+            .setContentText(status)
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setOngoing(true)
+            .build()
+        nm.notify(NOTIFICATION_ID, n)
+    }
+
+    // ---------- Handler ----------
+
+    private val handler = Handler(Looper.getMainLooper())
+
+    // ---------- Service 生命周期 ----------
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        // 前台 Service（防止系统杀）
+        val n = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("SmartScreen")
+            .setContentText("服务运行中")
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setOngoing(true)
+            .build()
+        startForeground(NOTIFICATION_ID, n)
+        // 开始扫描
+        startScanning()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // 确保前台运行
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        stopScanning()
+        stopGps()
+        gatt?.close()
+        gatt = null
+        super.onDestroy()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "SmartScreen 连接",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            channel.description = "BLE 连接状态"
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(channel)
+        }
+    }
+}

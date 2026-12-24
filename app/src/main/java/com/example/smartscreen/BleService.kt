@@ -81,8 +81,15 @@ class BleService : Service() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 Log.i(TAG, "Connected")
-                broadcastStatus("已连接, 发现服务中...")
-                g.discoverServices()
+                broadcastStatus("已连接, 配对中...")
+                val device = g.device
+                if (device.bondState == BluetoothDevice.BOND_NONE) {
+                    // 手表端有配对确认, 触发配对(手表弹同意/拒绝, Just Works 自动完成)
+                    device.createBond()
+                } else {
+                    // 已绑定, 直接发现服务
+                    g.discoverServices()
+                }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 Log.i(TAG, "Disconnected")
                 connected = false
@@ -117,6 +124,26 @@ class BleService : Service() {
                 val cmd = String(c.value ?: return)
                 Log.d(TAG, "Notify: $cmd")
                 handleCommand(cmd)
+            }
+        }
+    }
+
+    // 配对状态监听: 配对完成 -> 发现服务; 配对取消 -> 重连
+    private val bondReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
+            val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+            when (device?.bondState) {
+                BluetoothDevice.BOND_BONDED -> {
+                    Log.i(TAG, "已配对 ${device.address}")
+                    broadcastStatus("已配对, 发现服务中...")
+                    gatt?.discoverServices()
+                }
+                BluetoothDevice.BOND_NONE -> {
+                    Log.i(TAG, "配对取消/失败")
+                    broadcastStatus("配对未确认")
+                    scheduleReconnect()
+                }
             }
         }
     }
@@ -270,6 +297,7 @@ class BleService : Service() {
         super.onCreate()
         instance = this
         createNotificationChannel()
+        registerReceiver(bondReceiver, IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED))
         // 前台 Service（防止系统杀）
         val n = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("SmartScreen")
@@ -309,6 +337,7 @@ class BleService : Service() {
 
     override fun onDestroy() {
         instance = null
+        try { unregisterReceiver(bondReceiver) } catch (_: Exception) {}
         stopScanning()
         stopGps()
         gatt?.close()

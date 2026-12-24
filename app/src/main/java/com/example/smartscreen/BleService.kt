@@ -127,6 +127,7 @@ class BleService : Service() {
             val svc = g.getService(SERVICE_UUID) ?: run {
                 broadcastStatus("未找到 GATT 服务"); return
             }
+            saveDeviceAddress(g.device.address)
             writeChar = svc.getCharacteristic(WRITE_UUID)
             val notifyChar = svc.getCharacteristic(NOTIFY_UUID)
             connected = true
@@ -294,8 +295,32 @@ class BleService : Service() {
     @SuppressLint("MissingPermission")
     private fun connectTo(device: BluetoothDevice) {
         Log.i(TAG, "Connecting to ${device.address}")
-        broadcastStatus("已连接, 发现服务中...")
-        gatt = device.connectGatt(this, false, gattCallback)
+        saveDeviceAddress(device.address)
+        broadcastStatus("连接中...")
+        // autoConnect=true: 断开后系统自动重连(后台也可靠)
+        gatt = device.connectGatt(this, true, gattCallback)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectToSaved() {
+        val addr = getSavedDeviceAddress() ?: run { startScanning(); return }
+        try {
+            val adapter = BluetoothAdapter.getDefaultAdapter() ?: return
+            val device = adapter.getRemoteDevice(addr)
+            Log.i(TAG, "自动连接已保存设备 $addr")
+            gatt = device.connectGatt(this, true, gattCallback)
+        } catch (e: Exception) {
+            Log.e(TAG, "自动连接失败: ${e.message}")
+            startScanning()
+        }
+    }
+
+    private fun saveDeviceAddress(addr: String) {
+        getSharedPreferences("ble", Context.MODE_PRIVATE).edit().putString("addr", addr).apply()
+    }
+
+    private fun getSavedDeviceAddress(): String? {
+        return getSharedPreferences("ble", Context.MODE_PRIVATE).getString("addr", null)
     }
 
     private fun scheduleReconnect() {
@@ -304,7 +329,7 @@ class BleService : Service() {
         handler.postDelayed(reconnectRunnable, RECONNECT_DELAY_MS)
     }
 
-    private val reconnectRunnable = Runnable { startScanning() }
+    private val reconnectRunnable = Runnable { connectToSaved() }
 
     @SuppressLint("MissingPermission")
     fun sendToWatch(data: String) {
@@ -405,8 +430,8 @@ class BleService : Service() {
             .setOngoing(true)
             .build()
         startForeground(NOTIFICATION_ID, n)
-        // 开始扫描
-        startScanning()
+        // 优先连接已保存设备(autoConnect 后台可靠), 否则扫描
+        connectToSaved()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

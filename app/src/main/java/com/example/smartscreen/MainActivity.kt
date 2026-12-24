@@ -18,6 +18,7 @@ import android.media.session.MediaController
 import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.net.Uri
 import android.os.*
 import android.provider.Settings
 import android.telephony.PhoneStateListener
@@ -96,9 +97,21 @@ class MainActivity : AppCompatActivity() {
             val intent = Intent(this, BleService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
             btnStart?.isEnabled = false; btnStart?.text = "后台运行中"
+            requestIgnoreBatteryOptimization()
         } else {
             ActivityCompat.requestPermissions(this, perms.toTypedArray(), REQ_PERM)
         }
+    }
+
+    private fun requestIgnoreBatteryOptimization() {
+        try {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                intent.data = Uri.parse("package:$packageName")
+                startActivity(intent)
+            }
+        } catch (_: Exception) {}
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
